@@ -1,3 +1,7 @@
-def validate_card(card_number: str) -> bool:
+def validate_card(card_number: str) -> dict:
     normalized = card_number.replace(" ", "").replace("-", "")
-    return normalized.isdigit() and len(normalized) in {15, 16}
+    is_valid = normalized.isdigit() and len(normalized) == 16
+    return {
+        "valid": is_valid,
+        "network": "visa" if normalized.startswith("4") else "unknown",
+    }

@@ -1,93 +1,170 @@
-# 39012371
+# Tripwire
 
-Transcend Hackathon Showcase workspace for @vivekyarra567 (DevPost: vivekyarra567). Visit the [onboarding issue](https://gitlab.com/gitlab-ai-hackathon/transcend/39012371/-/work_items/1) to get started.
+Tripwire analyzes merge requests with GitLab Orbit's knowledge graph and posts a concrete risk report: downstream impact, historical failure signals, security findings, and suggested reviewers.
 
-## Getting started
+## Showcase Finding
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+In testing, Tripwire caught a silent payment bypass bug where a return-type change (`bool` → `dict`) would make all card validation checks pass regardless of validity, because non-empty dicts are truthy in Python.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+The changed file was only `src/validation.py`, but Tripwire identified the real downstream chain:
 
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
-
-```
-cd existing_repo
-git remote add origin https://gitlab.com/gitlab-ai-hackathon/transcend/39012371.git
-git branch -M main
-git push -uf origin main
+```text
+src/notifications.py
+        calls
+src/payments.py
+        calls
+src/validation.py::validate_card()
 ```
 
-## Integrate with your tools
+The result was a `CRITICAL` report: invalid cards could be treated as valid, receipts could be sent for invalid transactions, and the affected downstream files were not included in the MR diff.
 
-* [Set up project integrations](https://gitlab.com/gitlab-ai-hackathon/transcend/39012371/-/settings/integrations)
+## Actual Tripwire Output
 
-## Collaborate with your team
+````markdown
+## 🔱 Tripwire Risk Report — MR !3: *Change card validation contract*
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+### 🔴 `CRITICAL` Risk Level
 
-## Test and Deploy
+---
 
-Use the built-in continuous integration in GitLab.
+### 📁 Impact Scope — Downstream Files & Functions
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+| File | Function | Role |
+|------|----------|------|
+| `src/validation.py` | `validate_card(card_number: str)` | **Source of change** — return type `bool → dict` |
+| `src/payments.py` | *(unaudited caller)* | **Direct downstream** — boolean check on `validate_card()` now always `True` |
+| `src/notifications.py` | *(unaudited caller)* | **Indirect downstream** — may send confirmations for invalid cards |
 
-***
+> ⚠️ `src/payments.py` and `src/notifications.py` are **not included in this MR's diff** but are confirmed downstream dependents per the MR description (`notifications.py → payments.py → validation.py`).
 
-# Editing this README
+---
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### 🎯 Top 3 Specific Risks
 
-## Suggestions for a good README
+**🥇 Risk 1 — Silent Payment Bypass via Broken Return Type Contract**
+**`src/validation.py` → `validate_card()`** | 🔴 CRITICAL
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+`validate_card()` now returns a `dict` instead of a `bool`. Any call in `src/payments.py` of the form `if validate_card(card_number):` will **always evaluate to `True`** — a non-empty `dict` is always truthy in Python, regardless of the `"valid"` key's value. Invalid cards will silently pass payment processing with no exception raised.
 
-## Name
-Choose a self-explaining name for your project.
+```python
+# src/payments.py — silent breakage
+if validate_card(card_number):   # dict is ALWAYS truthy!
+    process_payment(...)         # runs even for INVALID cards ❌
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+---
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+**🥈 Risk 2 — Silent Regression: 15-Digit Card Support Dropped**
+**`src/validation.py` → `validate_card()`** | 🔴 CRITICAL
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+The original implementation accepted `len in {15, 16}`. The new implementation uses `len == 16` only. **American Express cards (15 digits) are now silently rejected** with no migration notice, deprecation warning, or mention in the MR description.
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+---
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+**🥉 Risk 3 — Unaudited Indirect Caller: `src/notifications.py`**
+**`src/notifications.py`** (absent from diff) | 🟠 HIGH
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+Confirmed via MR description dependency chain. If `src/payments.py` processes payments for invalid cards (Risk 1), `src/notifications.py` will dispatch confirmations for those invalid transactions. No atomic update was made to the full call chain in this MR.
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+---
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+### 👤 Suggested Reviewer
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+| Role | Rationale |
+|------|-----------|
+| **Owner of `src/payments.py`** | Must audit all `validate_card()` call sites; replace `if validate_card(x):` → `if validate_card(x)["valid"]:` |
+| **Owner of `src/notifications.py`** | Must verify no confirmation is triggered on invalid-card payment paths |
+| **Security / Payments Domain Expert** | To assess PAN logging exposure, AmEx regression intent, and missing Luhn validation |
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+> Check `CODEOWNERS` for `src/payments.py` and `src/notifications.py` — those owners should be **mandatory reviewers**.
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+---
 
-## License
-For open source projects, say how it is licensed.
+### 🔐 Security Findings
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+| Source | Result |
+|--------|--------|
+| Pipeline security scan (MR branch) | ⚠️ Unavailable — scanner access denied |
+| Project vulnerability report | ⚠️ Unavailable — scanner access denied |
+| **Confirmed open findings** | **0** *(unresolvable — not confirmed clean)* |
+
+Manual review recommended for: input sanitization on `card_number` (no max-length guard), PAN logging exposure in `src/payments.py`, and absence of Luhn algorithm validation.
+
+---
+
+### 🏷️ Risk Summary
+
+| Risk | Severity | Mitigated? |
+|------|----------|------------|
+| Return type `bool → dict` breaks callers (`src/validation.py`) | 🔴 CRITICAL | ❌ No |
+| Silent payment bypass — dict always truthy (`src/payments.py`) | 🔴 CRITICAL | ❌ No |
+| 15-digit AmEx card support silently dropped (`src/validation.py`) | 🔴 CRITICAL | ❌ No |
+| Indirect caller not updated (`src/notifications.py`) | 🟠 HIGH | ❌ No |
+| Incomplete network detection — Mastercard, Discover unhandled | 🟡 MEDIUM | ❌ No |
+| Security scanner data unavailable | ⚠️ Unknown | Needs follow-up |
+
+---
+
+> **🚫 Tripwire Verdict: DO NOT MERGE** — This MR modifies a payment validation contract without atomically updating confirmed downstream callers. The `bool → dict` return type change introduces a silent payment bypass. The 15-digit card regression is undocumented. All issues must be resolved and the full dependency chain updated before this is safe to ship.
+
+---
+
+*Powered by GitLab Orbit Knowledge Graph*
+````
+
+## The Problem
+
+Developers merge code without a precise view of downstream impact. A small file change can affect hidden callers, historically unstable paths, vulnerable code, or review ownership that is not obvious from the diff.
+
+## The Solution
+
+Tripwire queries GitLab Orbit from a GitLab Duo Agent Platform flow. It maps changed files to dependent files and functions, checks prior reverted or hotfixed MRs, counts security findings, and recommends the reviewer most likely to understand the blast radius.
+
+## How It Works
+
+```text
+MR mention / assign / assign reviewer
+        |
+        v
++---------------------+
+| fetch_orbit_context |
++---------------------+
+        |
+        v
++----------------------+
+| calculate_risk_score |
++----------------------+
+        |
+        v
++-----------------+
+| post_mr_comment |
++-----------------+
+        |
+        v
+Formatted Tripwire risk report on the MR
+```
+
+## Setup
+
+1. Enable GitLab Duo Agent Platform in the GitLab group.
+2. Add the Tripwire agent and `mr-risk-analyzer` flow to the project.
+3. Enable the flow in the project with `Mention`, `Assign`, and `Assign reviewer` triggers.
+4. Assign Tripwire to a merge request, assign it as reviewer, or mention it in a merge request comment.
+
+Tripwire does not auto-fire on MR open or MR update because GitLab custom flow triggers do not expose those event types.
+
+## Invocation
+
+Assign Tripwire as a reviewer on your MR, assign it to the MR, or @-mention it in a comment. It will analyze the merge request using GitLab Orbit's knowledge graph and post a risk report back to the MR.
+
+In this project, Tripwire's flow service account is:
+
+```text
+@ai-mr-risk-analyzer-gitlab-ai-hackathon
+```
+
+## Built With
+
+- GitLab Orbit
+- GitLab Duo Agent Platform
+- GitLab Flows

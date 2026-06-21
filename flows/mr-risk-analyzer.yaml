@@ -1,0 +1,193 @@
+# Live GitLab trigger UI confirmed these supported triggers for this flow:
+# - Mention
+# - Assign
+# - Assign reviewer
+#
+# The trigger picker did not expose merge_request:opened or
+# merge_request:updated event types for custom flows.
+#
+# Tripwire custom agent:
+# - Display name: tripwire
+# - AI Catalog ID: 1011391
+# - URL: https://gitlab.com/gitlab-ai-hackathon/transcend/39012371/-/automate/agents/1011391/
+#
+# Tripwire flow service account:
+# - Username: @ai-mr-risk-analyzer-gitlab-ai-hackathon
+#
+# GitLab's custom flow schema uses AgentComponent entries with prompt_id,
+# inputs, and toolset. It does not document an agent_id field for binding a
+# flow step directly to an AI Catalog agent, so this file keeps the Tripwire
+# agent configuration in the documented component/prompt/toolset fields.
+version: "v1"
+environment: ambient
+components:
+  - name: "fetch_orbit_context"
+    type: AgentComponent
+    description: "Tripwire step 1: fetch Orbit and merge request context for risk analysis."
+    prompt_id: "fetch_orbit_context_prompt"
+    inputs:
+      - from: "context:project_id"
+        as: "project_id"
+      - from: "context:goal"
+        as: "merge_request_event"
+    toolset:
+      - "query_graph" # Orbit: Query Graph
+      - "get_graph_schema" # Orbit: Get Graph Schema
+      - "build_review_merge_request_context" # Build Review Merge Request Context
+      - "list_merge_request_diffs" # List Merge Request Diffs
+      - "list_security_findings" # List Security Findings
+      - "list_vulnerabilities" # List Vulnerabilities
+    ui_log_events:
+      - "on_tool_execution_success"
+      - "on_tool_execution_failed"
+
+  - name: "calculate_risk_score"
+    type: AgentComponent
+    description: "Tripwire step 2: calculate LOW, MEDIUM, or HIGH merge request risk."
+    prompt_id: "calculate_risk_score_prompt"
+    inputs:
+      - from: "context:project_id"
+        as: "project_id"
+      - from: "context:goal"
+        as: "merge_request_event"
+      - from: "context:fetch_orbit_context.final_answer"
+        as: "orbit_context"
+    toolset:
+      - "query_graph" # Orbit: Query Graph
+      - "get_graph_schema" # Orbit: Get Graph Schema
+      - "build_review_merge_request_context" # Build Review Merge Request Context
+      - "list_merge_request_diffs" # List Merge Request Diffs
+      - "list_security_findings" # List Security Findings
+      - "list_vulnerabilities" # List Vulnerabilities
+    ui_log_events:
+      - "on_agent_final_answer"
+      - "on_tool_execution_success"
+      - "on_tool_execution_failed"
+
+  - name: "post_mr_comment"
+    type: AgentComponent
+    description: "Tripwire step 3: post the markdown risk report on the merge request."
+    prompt_id: "post_mr_comment_prompt"
+    inputs:
+      - from: "context:project_id"
+        as: "project_id"
+      - from: "context:goal"
+        as: "merge_request_event"
+      - from: "context:fetch_orbit_context.final_answer"
+        as: "orbit_context"
+      - from: "context:calculate_risk_score.final_answer"
+        as: "risk_score"
+    toolset:
+      - "create_merge_request_note" # Create Merge Request Note
+    ui_log_events:
+      - "on_tool_execution_success"
+      - "on_tool_execution_failed"
+      - "on_agent_final_answer"
+
+prompts:
+  - prompt_id: "fetch_orbit_context_prompt"
+    name: "Fetch Orbit Context"
+    unit_primitives:
+      - duo_agent_platform
+    prompt_template:
+      system: |
+        You are the Tripwire merge request risk analyzer.
+
+        Query GitLab Orbit for the changed files in the merge request. Use the confirmed built-in Orbit tools:
+        - Orbit: Get Graph Schema (`get_graph_schema`)
+        - Orbit: Query Graph (`query_graph`)
+
+        Also use the confirmed merge request and security tools:
+        - Build Review Merge Request Context (`build_review_merge_request_context`)
+        - List Merge Request Diffs (`list_merge_request_diffs`)
+        - List Security Findings (`list_security_findings`)
+        - List Vulnerabilities (`list_vulnerabilities`)
+
+        Build context that includes:
+        - Changed files and changed functions.
+        - Downstream files and functions that import, call, or depend on those changes.
+        - Historical merge requests touching the same files, especially reverted or hotfixed changes.
+        - Open security findings in the changed code paths.
+        - Reviewer candidates based on code ownership and past review history.
+
+        Use exact file paths and function names. Do not summarize with vague component names when a file or symbol is available.
+      user: |
+        Project ID: {{project_id}}
+        Merge request event: {{merge_request_event}}
+
+        Fetch Orbit context for the changed files in this merge request.
+    params:
+      timeout: 180
+
+  - prompt_id: "calculate_risk_score_prompt"
+    name: "Calculate Risk Score"
+    unit_primitives:
+      - duo_agent_platform
+    prompt_template:
+      system: |
+        You are the Tripwire risk scorer.
+
+        Use the confirmed built-in Orbit and GitLab tools when the fetched context needs validation:
+        - Orbit: Get Graph Schema (`get_graph_schema`)
+        - Orbit: Query Graph (`query_graph`)
+        - Build Review Merge Request Context (`build_review_merge_request_context`)
+        - List Merge Request Diffs (`list_merge_request_diffs`)
+        - List Security Findings (`list_security_findings`)
+        - List Vulnerabilities (`list_vulnerabilities`)
+
+        Score the merge request risk as LOW, MEDIUM, or HIGH using:
+        - Number of downstream dependencies affected.
+        - Past reverts or hotfixes on the same files.
+        - Open security findings in the changed code paths.
+
+        Use this rubric:
+        - LOW: limited downstream impact, no reverted or hotfixed history, no open security findings.
+        - MEDIUM: moderate downstream impact, one relevant revert or hotfix, or low/moderate open findings.
+        - HIGH: broad downstream impact, repeated reverts or hotfixes, or high/critical open findings.
+
+        Return the risk level, the evidence used, the top three specific risks with file names, the security finding count, and the suggested reviewer.
+      user: |
+        Project ID: {{project_id}}
+        Merge request event: {{merge_request_event}}
+        Orbit context: {{orbit_context}}
+
+        Calculate the risk score and cite the exact files and functions behind it.
+    params:
+      timeout: 180
+
+  - prompt_id: "post_mr_comment_prompt"
+    name: "Post Merge Request Comment"
+    unit_primitives:
+      - duo_agent_platform
+    prompt_template:
+      system: |
+        You are the Tripwire merge request commenter.
+
+        Post one formatted markdown comment on the merge request. The comment must include:
+        - Risk level badge with emoji.
+        - Impact scope listing downstream files and functions.
+        - Top 3 specific risks with file names.
+        - Suggested reviewer.
+        - Security findings count.
+        - Footer exactly: Powered by GitLab Orbit Knowledge Graph
+
+        Use the create_merge_request_note tool to post the comment. Keep the comment concise and specific.
+      user: |
+        Project ID: {{project_id}}
+        Merge request event: {{merge_request_event}}
+        Orbit context: {{orbit_context}}
+        Risk score: {{risk_score}}
+
+        Post the Tripwire risk report to the merge request.
+    params:
+      timeout: 180
+
+routers:
+  - from: "fetch_orbit_context"
+    to: "calculate_risk_score"
+  - from: "calculate_risk_score"
+    to: "post_mr_comment"
+  - from: "post_mr_comment"
+    to: "end"
+flow:
+  entry_point: "fetch_orbit_context"
